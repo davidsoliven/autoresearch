@@ -47,14 +47,16 @@ Replace the current text-LLM dependencies with the diffusion stack:
 - `peft`
 - `accelerate`
 - `safetensors`
-- `open_clip_torch` (for CLIP-I, CLIP-T)
+- `open_clip_torch` (for CLIP-T)
+- `dreamsim` (perceptual similarity — 96.2% human agreement)
+- `lpips` (perceptual diversity metric)
 - `torch` (keep, update if needed)
 - `torchvision`
 - `Pillow`
 - `bitsandbytes` (8-bit quantization)
 - `optimum-quanto` (quantization)
 - `lycoris-lora` (LoRA variants)
-- `anthropic` or `openai` (for vision-LLM judge, depending on preference)
+- `anthropic` (for vision-LLM judge via Claude)
 
 **Effort**: ~0.5 day. Main risk: ai-toolkit's dependency on a specific diffusers commit hash.
 
@@ -106,56 +108,104 @@ def evaluate_lora(lora_path, reference_dir, eval_prompts, eval_seeds):
     """
 ```
 
-#### Embedding Metrics (fast, deterministic — the "val_bpb equivalent")
+#### Metric Landscape (research findings)
 
+The evaluation research surfaced a richer set of options than initially considered:
+
+| Metric | What it measures | Human correlation | Speed | Notes |
+|--------|-----------------|-------------------|-------|-------|
+| **DINO/DINOv2** | Subject identity fidelity | Good — DreamBooth's primary metric | Fast | Self-supervised; better at fine-grained identity than CLIP |
+| **CLIP-I** | Semantic image similarity | Moderate | Fast | Weaker for identity (collapses similar subjects) |
+| **CLIP-T** | Prompt adherence | Moderate | Fast | Standard text-image alignment |
+| **DreamSim** | Perceptual similarity (ensemble) | **96.2% human agreement** | Fast | Ensemble of CLIP+OpenCLIP+DINO, LoRA-finetuned on human triplets |
+| **VQAScore** | Text-image alignment | **Outperforms CLIPScore and GPT-4V** | Fast | VQA-based; best published prompt fidelity metric |
+| **DiffSim** | Visual similarity via denoising UNet | Surpasses CLIP and DINOv2 | Slow | Uses diffusion model itself; novel but compute-heavy |
+| **LPIPS** | Low-level perceptual difference | Good for visual realism | Fast | Complements high-level metrics |
+| **FaceSim (ArcFace)** | Face identity specifically | Excellent for faces | Fast | Only relevant for person concepts |
+| **FID/KID** | Distribution quality | Poor for small sets | Needs many samples | Requires 5K+ images; not practical per-run |
+
+**Key finding**: No single metric is sufficient. The LyCORIS framework (ICLR 2024) separates evaluation into fidelity, controllability, diversity, and base model preservation — using different metrics for each axis.
+
+**Key finding**: The community has no widely adopted fully-automated evaluation pipeline. Most practitioners rely on visual inspection of sample grids. This is exactly the gap autoresearch fills.
+
+#### Recommended Metric Stack
+
+**Tier 1 — Primary composite score (fast, every run):**
 ```python
-def compute_clip_i(generated_images, reference_images) -> float:
-    """CLIP ViT-L/14 image embeddings cosine similarity"""
-
 def compute_dino(generated_images, reference_images) -> float:
-    """DINOv2 ViT-L/14 image embeddings cosine similarity"""
+    """DINOv2 ViT-L/14 cosine similarity — best single identity metric"""
+
+def compute_dreamsim(generated_images, reference_images) -> float:
+    """DreamSim perceptual similarity — 96.2% human agreement"""
 
 def compute_clip_t(generated_images, prompts) -> float:
-    """CLIP text-image alignment score"""
+    """CLIP text-image alignment — prompt adherence"""
 
-def composite_score(clip_i, dino, clip_t) -> float:
-    """Weighted average: 0.4*CLIP_I + 0.4*DINO + 0.2*CLIP_T"""
+def composite_score(dino, dreamsim, clip_t) -> float:
+    """0.35*DINO + 0.35*DreamSim + 0.3*CLIP_T"""
 ```
 
-#### Vision-LLM Judge (slow, rich — diagnostic signal)
+DreamSim replaces CLIP-I — it's strictly better (ensembles CLIP+DINO+OpenCLIP, fine-tuned on human judgments, pip-installable).
 
-Called selectively: on improvements, or every Nth run:
+**Tier 2 — Supplementary metrics (fast, logged but not in composite):**
+```python
+def compute_lpips_diversity(generated_images) -> float:
+    """Average LPIPS between generated image pairs — diversity check"""
+
+def compute_facesim(generated_images, reference_images) -> float:
+    """ArcFace cosine similarity — only for person concepts, optional"""
+```
+
+**Tier 3 — Vision-LLM judge (slow, selective):**
+
+Called on improvements or every Nth run. Based on OpenSubject (Dec 2025) rubric pattern:
 
 ```python
 def vision_llm_judge(generated_images, reference_images, prompt_used) -> dict:
     """
-    Send image grid + references to Claude/GPT-4V.
-    Structured rubric:
-    - concept_fidelity (1-10): Does the generated image capture the concept?
-    - detail_accuracy (1-10): Are fine details (texture, color, shape) correct?
-    - prompt_adherence (1-10): Does the image match the prompt beyond the concept?
-    - artifacts (1-10): Freedom from LoRA artifacts (color shifts, distortion)
-    - diagnostic: Free-text description of what's working and what's not
+    Send image grid + references to Claude vision API.
+    Structured rubric (following OpenSubject pattern):
+    - identity_fidelity (0-10): Does the concept match the reference?
+    - prompt_adherence (0-10): Does the image follow the prompt beyond the concept?
+    - detail_accuracy (0-10): Fine details — texture, color, proportions
+    - artifacts (0-10): Freedom from LoRA artifacts (color shifts, distortion, blurriness)
+    - diagnostic: Free-text — what's working, what's failing, suggested direction
     Returns JSON with scores + diagnostic text.
     """
 ```
+
+**Known VLM judge caveats** (from MLLM-as-a-Judge, ICML 2024):
+- GPT-4V achieves ~70% human agreement, ~80% on pairwise comparisons
+- High-score clustering bias (models tend to give 4/5 for everything)
+- Position bias in pairwise comparisons (~40% inconsistency)
+- Mitigation: structured rubric, JSON output format, average over K=3 runs
+
+#### Evaluation Time Budget
+
+For 8 generated images per run:
+- Image generation (Flux): ~16-40 seconds (2-5 sec/image on H100)
+- DINOv2 + DreamSim + CLIP-T: ~5 seconds
+- LPIPS diversity: ~2 seconds
+- Vision-LLM judge (when called): ~10-20 seconds (API latency)
+- **Total: ~30-60 seconds** — well within budget on top of 10-min training
 
 **Output format** (printed, analogous to current val_bpb summary):
 ```
 ---
 composite_score:   0.7234
-clip_i:            0.7512
-dino:              0.6891
-clip_t:            0.7300
+dino:              0.7512
+dreamsim:          0.7891
+clip_t:            0.6300
+lpips_diversity:   0.4200
 training_seconds:  600.1
-total_seconds:     640.3
+total_seconds:     660.3
 peak_vram_mb:      23500.0
 num_steps:         1200
 lora_rank:         16
 ---
 ```
 
-**Effort**: ~2-3 days (embedding metrics: 1 day, vision-LLM judge: 1-2 days)
+**Effort**: ~2-3 days (embedding metrics + DreamSim: 1 day, vision-LLM judge: 1-2 days)
 
 ### 4. `train.py` — Training Script (Complete Rewrite)
 
@@ -221,10 +271,10 @@ Rewrite for diffusion LoRA experimentation. Same structure, new domain:
 
 ## The goal: maximize composite_score
 Higher is better (inverse of val_bpb convention).
-composite_score = 0.4*CLIP_I + 0.4*DINO + 0.2*CLIP_T
+composite_score = 0.35*DINO + 0.35*DreamSim + 0.3*CLIP_T
 
 ## Results logging
-commit  composite_score  clip_i  dino  clip_t  memory_gb  status  description
+commit  composite_score  dino  dreamsim  clip_t  memory_gb  status  description
 ```
 
 **Effort**: ~0.5 day
