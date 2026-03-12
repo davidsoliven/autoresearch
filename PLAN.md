@@ -5,10 +5,19 @@
 Retool the autoresearch autonomous experimentation framework to optimize **Flux LoRA training for concept reproduction** (people, objects, styles). Build on top of [ostris/ai-toolkit](https://github.com/ostris/ai-toolkit) for the training backend. Preserve autoresearch's core innovation: an AI agent that autonomously experiments with hyperparameters in fixed-budget runs, keeping improvements and discarding failures.
 
 ### Key Decisions
-- **Base model**: Flux (via ai-toolkit)
-- **Time budget**: 10 minutes per run (up from 5)
-- **Evaluation**: Hybrid — embedding metrics (CLIP-I, DINO, CLIP-T) for keep/discard decisions + vision-LLM judge for diagnostic feedback
+- **Base model**: FLUX.2 [dev] (32B) on DGX Spark (RTX PRO 6000 + 128GB unified memory)
+- **Time budget**: 10 minutes per run (configurable; ~600-1200 steps at batch 1)
+- **Evaluation**: Hybrid — embedding metrics (DINO, DreamSim, CLIP-T) for keep/discard + local vision-LLM (Qwen2.5-VL-72B) for diagnostics, with Gemini 3 as cloud fallback
 - **Training backend**: ai-toolkit (YAML-driven, extension system, already handles Flux LoRA)
+- **Vision-LLM judge**: Local-first — Qwen/Qwen2.5-VL-72B-Instruct via HuggingFace/vLLM; Google Gemini 3 API as fallback when local scores feel off
+- **Dataset convention**: `datasets/<concept_name>/` with images + optional .txt caption files
+- **Agent can modify eval prompts**: Yes — prompt engineering for the concept is part of LoRA quality
+
+### Hardware: DGX Spark
+- GPU: RTX PRO 6000 (24GB VRAM, but unified memory up to 128GB)
+- Flux 32B quantized to 8-bit fits comfortably with unified memory
+- Qwen2.5-VL-72B can run locally on the same machine (quantized, when GPU is free between training runs)
+- Key advantage: unified memory means less VRAM pressure than typical 24GB consumer cards
 
 ---
 
@@ -56,7 +65,8 @@ Replace the current text-LLM dependencies with the diffusion stack:
 - `bitsandbytes` (8-bit quantization)
 - `optimum-quanto` (quantization)
 - `lycoris-lora` (LoRA variants)
-- `anthropic` (for vision-LLM judge via Claude)
+- `vllm` or `transformers` (for local Qwen2.5-VL-72B inference)
+- `google-genai` (for Gemini 3 cloud fallback judge)
 
 **Effort**: ~0.5 day. Main risk: ai-toolkit's dependency on a specific diffusers commit hash.
 
@@ -76,13 +86,16 @@ prepare.py
 
 **Key constants** (analogous to current `MAX_SEQ_LEN`, `TIME_BUDGET`):
 ```python
-TIME_BUDGET = 600          # 10 minutes
+TIME_BUDGET = 600          # 10 minutes (configurable — agent may propose longer)
 MIN_IMAGES = 5             # minimum concept images
-EVAL_PROMPTS = [...]       # fixed prompts for evaluation generation
+EVAL_PROMPTS = [...]       # default prompts (agent CAN modify in train.py)
 EVAL_SEEDS = [42, 137, 256, 512]  # fixed seeds for reproducibility
 EVAL_NUM_IMAGES = 8        # images generated per evaluation
-CLIP_MODEL = "ViT-L/14"   # for CLIP-I and CLIP-T
+CLIP_MODEL = "ViT-L/14"   # for CLIP-T
 DINO_MODEL = "dinov2_vitl14"  # for DINO similarity
+FLUX_MODEL = "black-forest-labs/FLUX.2-dev"  # base model
+VLM_LOCAL = "Qwen/Qwen2.5-VL-72B-Instruct"  # local vision-LLM judge
+VLM_CLOUD = "gemini-3"    # cloud fallback judge
 ```
 
 **Exports** (used by train.py and evaluate.py):
@@ -156,14 +169,29 @@ def compute_facesim(generated_images, reference_images) -> float:
     """ArcFace cosine similarity — only for person concepts, optional"""
 ```
 
-**Tier 3 — Vision-LLM judge (slow, selective):**
+**Tier 3 — Vision-LLM judge (local-first, selective):**
 
-Called on improvements or every Nth run. Based on OpenSubject (Dec 2025) rubric pattern:
+Called on improvements or every Nth run. Based on OpenSubject (Dec 2025) rubric pattern.
+
+**Primary: Qwen2.5-VL-72B-Instruct (local)**
+- Runs on DGX Spark via vLLM or transformers when GPU is free (between training runs)
+- Quantized to 4-bit fits in ~40GB — feasible with unified memory
+- Zero API cost, no network latency, unlimited calls
+- Can run evaluation while next training config is being prepared
+
+**Fallback: Google Gemini 3 (cloud)**
+- When local scores feel off or for periodic calibration
+- Cross-validates local judge to catch systematic biases
+- API cost is minimal when used selectively
 
 ```python
-def vision_llm_judge(generated_images, reference_images, prompt_used) -> dict:
+def vision_llm_judge(generated_images, reference_images, prompt_used,
+                     provider="local") -> dict:
     """
-    Send image grid + references to Claude vision API.
+    Local-first vision-LLM evaluation.
+    provider="local" → Qwen2.5-VL-72B-Instruct via vLLM
+    provider="cloud" → Google Gemini 3 API
+
     Structured rubric (following OpenSubject pattern):
     - identity_fidelity (0-10): Does the concept match the reference?
     - prompt_adherence (0-10): Does the image follow the prompt beyond the concept?
@@ -175,19 +203,22 @@ def vision_llm_judge(generated_images, reference_images, prompt_used) -> dict:
 ```
 
 **Known VLM judge caveats** (from MLLM-as-a-Judge, ICML 2024):
-- GPT-4V achieves ~70% human agreement, ~80% on pairwise comparisons
+- Best VLMs achieve ~70% human agreement, ~80% on pairwise comparisons
 - High-score clustering bias (models tend to give 4/5 for everything)
 - Position bias in pairwise comparisons (~40% inconsistency)
 - Mitigation: structured rubric, JSON output format, average over K=3 runs
+- **Local advantage**: Since Qwen is free to run, we can afford K=3 averaging on every call
 
 #### Evaluation Time Budget
 
-For 8 generated images per run:
-- Image generation (Flux): ~16-40 seconds (2-5 sec/image on H100)
+For 8 generated images per run on DGX Spark (RTX PRO 6000):
+- Image generation (Flux 32B quantized): ~40-80 seconds (5-10 sec/image)
 - DINOv2 + DreamSim + CLIP-T: ~5 seconds
 - LPIPS diversity: ~2 seconds
-- Vision-LLM judge (when called): ~10-20 seconds (API latency)
-- **Total: ~30-60 seconds** — well within budget on top of 10-min training
+- Vision-LLM judge local (when called): ~30-60 seconds (Qwen inference)
+- **Total: ~1-2.5 minutes** — acceptable overhead on top of 10-min training
+
+Note: Flux generation on DGX Spark will be slower than H100 due to RTX PRO 6000's lower compute. Unified memory helps avoid OOM but doesn't speed up inference. May want to generate at 768px for evaluation speed and reserve 1024px for final quality checks.
 
 **Output format** (printed, analogous to current val_bpb summary):
 ```
@@ -262,12 +293,14 @@ Rewrite for diffusion LoRA experimentation. Same structure, new domain:
 - Network type (lora, lokr, locon, dora)
 - Selective layer training (which transformer blocks get LoRA)
 - Noise scheduling parameters
+- Evaluation prompts (prompt engineering for the concept is fair game)
+- TIME_BUDGET (can propose longer runs if justified)
 
 ## What you CANNOT modify:
-- prepare.py (dataset, evaluation, constants)
-- evaluate.py (evaluation pipeline)
-- The base Flux model choice
-- The concept image dataset
+- prepare.py (dataset preparation, reference embeddings)
+- evaluate.py (evaluation pipeline and metrics)
+- The base Flux model (FLUX.2 [dev])
+- The concept image dataset itself
 
 ## The goal: maximize composite_score
 Higher is better (inverse of val_bpb convention).
@@ -292,7 +325,7 @@ Base YAML template(s) for ai-toolkit that `train.py` generates from:
 
 Replace text-LLM plots with:
 - Composite score progression over experiments
-- CLIP-I / DINO / CLIP-T breakdown over time
+- DINO / DreamSim / CLIP-T breakdown over time
 - Generated image grids at key checkpoints
 - Vision-LLM judge diagnostic summaries
 - Hyperparameter correlation analysis
@@ -339,8 +372,8 @@ Add ai-toolkit as a git dependency in pyproject.toml.
 |-----------|------|-------|
 | pyproject.toml + ai-toolkit integration | 1 | Submodule setup, dependency resolution |
 | prepare.py (dataset + captioning + caching) | 1.5 | Image pipeline, latent/text pre-encoding |
-| evaluate.py (embedding metrics) | 1.5 | CLIP-I, DINO, CLIP-T computation |
-| evaluate.py (vision-LLM judge) | 1.5 | API integration, rubric design, structured output |
+| evaluate.py (embedding metrics) | 1.5 | DINO, DreamSim, CLIP-T computation |
+| evaluate.py (vision-LLM judge) | 2 | Local Qwen serving + Gemini fallback + rubric design |
 | train.py (ai-toolkit wrapper) | 2.5 | Config generation, time budget, training loop |
 | program.md (agent directives) | 0.5 | New search space, new rules |
 | config templates | 0.5 | Base YAML, eval prompts |
@@ -355,17 +388,45 @@ Add ai-toolkit as a git dependency in pyproject.toml.
 | Risk | Impact | Mitigation |
 |------|--------|------------|
 | ai-toolkit API instability (pinned to commit hashes) | Medium | Pin specific commit in submodule, test thoroughly |
-| 10-min budget too short for meaningful Flux LoRA training | High | May need 15-20 min; make TIME_BUDGET easily adjustable |
-| VRAM pressure (Flux is large, even quantized) | High | 8-bit quantization, gradient checkpointing, latent caching |
-| Embedding metrics don't correlate well with perceived quality for specific concept | Medium | Vision-LLM judge provides fallback signal; weights in composite score are tunable |
-| Vision-LLM API costs add up over many autonomous runs | Low | Only call on improvements or every Nth run; can be disabled |
-| Agent experiments are less diverse than text-LLM (fewer knobs to turn) | Medium | Expand search space: layer selection, network type, augmentation, prompt engineering |
+| 10-min budget too short for Flux LoRA on DGX Spark | High | Unified memory spillover slows training; agent can propose longer runs; benchmark early |
+| Unified memory spillover latency | Medium | Flux 32B quantized is tight in 24GB GPU; spillover to unified memory will reduce throughput |
+| Embedding metrics don't correlate well with perceived quality for specific concept | Medium | Local VLM judge provides fallback signal; weights in composite score are tunable |
+| Qwen VLM judge quality vs cloud models | Medium | Periodic calibration against Gemini 3; structured rubric + K=3 averaging mitigates |
+| Agent experiments are less diverse than text-LLM (fewer knobs to turn) | Medium | Expand search space: layer selection, network type, augmentation, prompt engineering, eval prompts |
+| Sequential eval bottleneck (train → unload → eval → unload → VLM judge) | Medium | Each phase needs full model swap; total cycle time may be 15-20 min per experiment |
 
 ---
 
-## Open Questions
+## DGX Spark VRAM/Memory Analysis
 
-1. **Which Flux variant?** FLUX.1-dev (best quality, non-commercial) vs FLUX.1-schnell (Apache 2.0, experimental training) vs FLUX.2-dev (newer, 24B text encoder)?
-2. **Vision-LLM provider**: Claude (via Anthropic API) vs GPT-4V (via OpenAI API)? Claude is natural given the autoresearch context.
-3. **Concept dataset convention**: Should `prepare.py` expect a specific folder structure (e.g., `datasets/<concept_name>/images/` + `datasets/<concept_name>/captions/`)?
-4. **Should the agent be allowed to modify evaluation prompts?** Current design says no (fixed in prepare.py), but prompt engineering for the concept is part of LoRA quality.
+The DGX Spark's unified memory architecture changes the VRAM calculus significantly:
+
+| Component | VRAM (GPU) | Unified Memory | Notes |
+|-----------|-----------|----------------|-------|
+| Flux 32B (8-bit quantized) | ~18GB | Spillover to unified | Fits in 24GB GPU with quantization |
+| LoRA adapters (rank 16) | ~50-200MB | — | Negligible |
+| Training overhead (grads, optimizer) | ~2-4GB | Spillover | AdamW 8-bit states |
+| Latent caching | — | ~1-2GB | Pre-encoded, loaded from disk |
+| **Training total** | **~22-24GB** | **+spillover** | Tight but feasible |
+| | | | |
+| Qwen2.5-VL-72B (4-bit) | ~40GB | Yes | Runs during eval phase, not concurrent with training |
+| Eval image generation (Flux) | ~18-20GB | Spillover | Same model, inference mode |
+| DINOv2 + DreamSim + CLIP | ~2-3GB | — | Lightweight |
+| **Eval total** | **~22-24GB** | **+spillover** | Sequential, not concurrent |
+
+**Key insight**: Training and evaluation are sequential, not concurrent. The GPU only needs to hold one workload at a time. The Qwen VLM judge runs *after* training completes and the training model is unloaded.
+
+**Risk**: Unified memory spillover will slow down training throughput compared to everything fitting in GPU VRAM. This may push effective steps/second lower, making the 10-minute budget yield fewer steps. Need to benchmark early.
+
+## Resolved Decisions
+
+1. ~~Which Flux variant?~~ → **FLUX.2 [dev] (32B)**
+2. ~~Vision-LLM provider?~~ → **Qwen2.5-VL-72B-Instruct (local) + Gemini 3 (cloud fallback)**
+3. ~~Dataset convention?~~ → **`datasets/<concept_name>/` with images + optional .txt captions**
+4. ~~Agent can modify eval prompts?~~ → **Yes** — prompt engineering is part of the optimization
+
+## Remaining Open Questions
+
+1. **ai-toolkit integration method**: Submodule vs vendor vs pip? Need to test which actually works cleanly with DGX Spark's environment.
+2. **Qwen VLM serving**: vLLM vs raw transformers? vLLM is faster but adds complexity. Raw transformers is simpler but slower. On DGX Spark with unified memory, raw transformers may be sufficient.
+3. **Evaluation image resolution**: Generate at 768px (fast) or 1024px (better quality signal)? Or generate at 768px normally and 1024px for periodic deep evals?
